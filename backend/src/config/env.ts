@@ -6,7 +6,7 @@ const envSchema = z.object({
         "development",
         "test",
         "production"
-    ]),
+    ]).default("development"),
 
     PORT: z.coerce.number().int().min(1).max(65535)
 });
