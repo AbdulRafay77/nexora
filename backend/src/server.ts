@@ -1,7 +1,7 @@
 import app from "./app.js";
+import { env } from "./config/env.js";
 
-const PORT = 5000;
-
-app.listen(PORT, () => {
-  console.log(`Nexora API is running on port ${PORT}`);
+app.listen(env.PORT, () => {
+  console.log(`Nexora API is running on port ${env.PORT}`);
+  console.log(`Environment: ${env.NODE_ENV}`);
 });
