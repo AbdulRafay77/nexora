@@ -8,7 +8,8 @@ const envSchema = z.object({
         "production"
     ]).default("development"),
 
-    PORT: z.coerce.number().int().min(1).max(65535)
+    PORT: z.coerce.number().int().min(1).max(65535),
+    DATABASE_URL: z.string().url()
 });
 
 const result = envSchema.safeParse(process.env);
