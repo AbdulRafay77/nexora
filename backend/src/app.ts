@@ -1,5 +1,6 @@
 import express from "express";
 import { errorHandler } from "./middleware/error.middleware.js";
+import { prisma } from "./config/database.js";
 
 const app = express();
 
@@ -10,6 +11,22 @@ app.get("/api/health", (req, res) => {
         status: "ok",
         message: "Nexora API is running"
     });
+});
+
+app.get("/api/ready", async (req, res) => {
+    try {
+        await prisma.$queryRaw`SELECT 1`;
+
+        res.status(200).json({
+            status: "ready",
+            database: "connected"
+        });
+    } catch (error) {
+        res.status(503).json({
+            status: "not_ready",
+            database: "unavailable"
+        });
+    }
 });
 
 // Handle routes that do not exist
