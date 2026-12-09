@@ -1,4 +1,5 @@
 import type { ErrorRequestHandler } from "express";
+import { Prisma } from "../generated/prisma/client.js";
 
 export const errorHandler: ErrorRequestHandler = (
     error: unknown,
@@ -8,6 +9,17 @@ export const errorHandler: ErrorRequestHandler = (
 ) => {
     if (res.headersSent) {
         next(error);
+        return;
+    }
+
+    if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === "P2002"
+    ) {
+        res.status(409).json({
+            success: false,
+            message: "A record with this value already exists"
+        });
         return;
     }
 
