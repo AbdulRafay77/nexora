@@ -21,3 +21,5 @@ coverage/
 Thumbs.db
 
 backend/src/generated/prisma/
+
+graphify-out/

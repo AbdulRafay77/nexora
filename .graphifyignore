@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+
+# Generated and compiled code
+dist/
+build/
+coverage/
+backend/src/generated/
+
+# Version control
+.git/
+
+# Sensitive configuration
+.env
+.env.*
+*.pem
+*.key
+
+# Logs and archives
+*.log
+*.zip
+*.pdf
+
+# Lock files
+package-lock.json
+
+# Graphify output
+graphify-out/
