@@ -1,5 +1,6 @@
 import { defineConfig } from "vitest/config";
 import dotenv from "dotenv";
+import { randomBytes } from "node:crypto";
 
 dotenv.config({
     path: ".env.test",
@@ -17,6 +18,7 @@ if (
 
 export default defineConfig({
     test: {
-        environment: "node"
+        environment: "node",
+        env: { JWT_SECRET: randomBytes(32).toString("hex") }
     }
 });
