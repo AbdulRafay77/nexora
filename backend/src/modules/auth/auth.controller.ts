@@ -1,6 +1,7 @@
 import type { Request, Response } from "express";
 import { loginSchema, registerSchema } from "./auth.validation.js";
 import { getProfile, loginUser, registerUser } from "./auth.service.js";
+import { env } from "../../config/env.js";
 
 export async function register(
     req: Request,
@@ -31,16 +32,39 @@ export async function register(
 
 export async function login(req: Request, res: Response) {
     const result = loginSchema.safeParse(req.body);
+
     if (!result.success) {
-        res.status(400).json({ success: false, message: "Validation failed" });
+        res.status(400).json({
+            success: false,
+            message: "Validation failed"
+        });
         return;
     }
-    const accessToken = await loginUser(result.data);
-    if (!accessToken) {
-        res.status(401).json({ success: false, message: "Invalid credentials" });
+
+    const auth = await loginUser(result.data);
+
+    if (!auth) {
+        res.status(401).json({
+            success: false,
+            message: "Invalid credentials"
+        });
         return;
     }
-    res.set("Cache-Control", "no-store").json({ success: true, data: { accessToken } });
+
+    res.cookie("refreshToken", auth.refreshToken, {
+        httpOnly: true,
+        secure: env.NODE_ENV === "production",
+        sameSite: "strict",
+        path: "/api/auth",
+        expires: auth.expiresAt
+    });
+
+    res.set("Cache-Control", "no-store").json({
+        success: true,
+        data: {
+            accessToken: auth.accessToken
+        }
+    });
 }
 
 export async function me(_req: Request, res: Response) {

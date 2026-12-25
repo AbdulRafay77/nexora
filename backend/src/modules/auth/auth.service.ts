@@ -2,6 +2,7 @@ import { prisma } from "../../config/database.js";
 import { hashPassword, verifyPassword } from "../../utils/password.js";
 import type { LoginInput, RegisterInput } from "./auth.validation.js";
 import { signAccessToken } from "./access-token.js";
+import { createSession } from "./session.service.js";
 
 const profileSelect = { id: true, email: true, role: true, createdAt: true } as const;
 // Matches the work factor in hashPassword so unknown accounts also pay the bcrypt cost.
@@ -25,11 +26,27 @@ export async function registerUser(input: RegisterInput) {
 export async function loginUser(input: LoginInput) {
     const user = await prisma.user.findUnique({
         where: { email: input.email },
-        select: { id: true, role: true, passwordHash: true }
+        select: {
+            id: true,
+            role: true,
+            passwordHash: true
+        }
     });
-    const valid = await verifyPassword(input.password, user?.passwordHash ?? dummyHash);
+
+    const valid = await verifyPassword(
+        input.password,
+        user?.passwordHash ?? dummyHash
+    );
+
     if (!user || !valid) return null;
-    return signAccessToken(user);
+
+    const accessToken = await signAccessToken(user);
+    const session = await createSession(user.id);
+
+    return {
+        accessToken,
+        ...session
+    };
 }
 
 export function getProfile(id: string) {
