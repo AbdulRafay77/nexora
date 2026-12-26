@@ -1,10 +1,38 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { jwtVerify, SignJWT } from "jose";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import app from "../src/app.js";
 import { prisma } from "../src/config/database.js";
 import { env } from "../src/config/env.js";
+import { REFRESH_TOKEN_LIFETIME_MS } from "../src/modules/auth/refresh-token.js";
+
+function readRefreshCookie(response: request.Response) {
+    const headers: string[] = response.get("Set-Cookie") ?? [];
+    const cookies = headers.filter(header => header.startsWith("refreshToken="));
+    expect(cookies.length).toBe(1);
+    const [pair, ...attributes] = cookies[0].split(/;\s*/);
+    const token = pair.slice("refreshToken=".length);
+    expect(/^[0-9a-f]{64}$/.test(token)).toBe(true);
+    expect(JSON.stringify(response.body).includes(token)).toBe(false);
+    const digest = createHash("sha256").update(token).digest("hex");
+    return { pair, token, digest, attributes };
+}
+
+function checkCookieAttributes(attributes: string[], expiresAt: Date) {
+    for (const required of ["HttpOnly", "SameSite=Strict", "Path=/api/auth", `Expires=${expiresAt.toUTCString()}`]) {
+        expect(attributes.includes(required), required).toBe(true);
+    }
+}
+
+function refresh(cookie?: string) {
+    const post = request(app).post("/api/auth/refresh");
+    return cookie === undefined ? post : post.set("Cookie", cookie);
+}
+
+function sessionState(id: string) {
+    return prisma.session.findUniqueOrThrow({ where: { id }, include: { refreshTokens: true } });
+}
 
 describe("Login and authenticated profile", () => {
     const email = `login-${randomUUID()}@example.com`;
@@ -25,6 +53,88 @@ describe("Login and authenticated profile", () => {
         } finally {
             await prisma.$disconnect();
         }
+    });
+
+    async function loginSession() {
+        const userSessions = { userId: profile.id };
+        const count = await prisma.session.count({ where: userSessions });
+        const started = Date.now();
+        const response = await request(app).post("/api/auth/login").send({ email, password }).expect(200);
+        const finished = Date.now();
+        const cookie = readRefreshCookie(response);
+        expect(await prisma.session.count({ where: userSessions })).toBe(count + 1);
+        const session = await prisma.session.findFirstOrThrow({
+            where: { ...userSessions, refreshTokens: { some: { tokenHash: cookie.digest } } },
+            include: { refreshTokens: true }
+        });
+        return { cookie, session, started, finished };
+    }
+
+    it("creates a session with only the SHA-256 digest and a scoped, expiring refresh cookie", async () => {
+        const { cookie, session, started, finished } = await loginSession();
+        expect(session.refreshTokens.length).toBe(1);
+        expect(session.refreshTokens[0].tokenHash === cookie.digest).toBe(true);
+        expect(JSON.stringify(session).includes(cookie.token)).toBe(false);
+        expect(session.refreshTokens[0].usedAt).toBeNull();
+        expect(session.revokedAt).toBeNull();
+        expect(session.expiresAt.getTime()).toBeGreaterThanOrEqual(started + REFRESH_TOKEN_LIFETIME_MS);
+        expect(session.expiresAt.getTime()).toBeLessThanOrEqual(finished + REFRESH_TOKEN_LIFETIME_MS);
+        checkCookieAttributes(cookie.attributes, session.expiresAt);
+    });
+
+    it("rotates once, preserves expiration, and permanently revokes the session on replay", async () => {
+        const { cookie, session } = await loginSession();
+        // Give this session a distinct remaining lifetime so a sliding expiry is detectable.
+        const expiresAt = new Date(session.expiresAt.getTime() - 60_000);
+        await prisma.session.update({ where: { id: session.id }, data: { expiresAt } });
+        const response = await refresh(cookie.pair).expect(200);
+        const replacement = readRefreshCookie(response);
+        expect(replacement.token !== cookie.token).toBe(true);
+        checkCookieAttributes(replacement.attributes, expiresAt);
+        const rotated = await sessionState(session.id);
+        expect(rotated.expiresAt).toEqual(expiresAt);
+        expect(rotated.revokedAt).toBeNull();
+        expect(rotated.refreshTokens.length).toBe(2);
+        expect(rotated.refreshTokens.find(row => row.tokenHash === cookie.digest)?.usedAt).toBeInstanceOf(Date);
+        expect(rotated.refreshTokens.find(row => row.tokenHash === replacement.digest)?.usedAt).toBeNull();
+
+        await refresh(cookie.pair).expect(401);
+        const revoked = await sessionState(session.id);
+        expect(revoked.revokedAt).toBeInstanceOf(Date);
+        await refresh(replacement.pair).expect(401);
+        const final = await sessionState(session.id);
+        expect(final.revokedAt).toEqual(revoked.revokedAt);
+        expect(final.refreshTokens.length).toBe(2);
+        expect(final.refreshTokens.find(row => row.tokenHash === replacement.digest)?.usedAt).toBeNull();
+    });
+
+    it("rejects missing, malformed, and unknown refresh tokens", async () => {
+        await refresh().expect(401);
+        await refresh("refreshToken=malformed").expect(401);
+        await refresh(`refreshToken=${randomBytes(32).toString("hex")}`).expect(401);
+    });
+
+    it("rejects an expired session without consuming or replacing its token", async () => {
+        const { cookie, session } = await loginSession();
+        await prisma.session.update({ where: { id: session.id }, data: { expiresAt: new Date(Date.now() - 1000) } });
+        await refresh(cookie.pair).expect(401);
+        const expired = await sessionState(session.id);
+        expect(expired.refreshTokens.length).toBe(1);
+        expect(expired.refreshTokens[0].id).toBe(session.refreshTokens[0].id);
+        expect(expired.refreshTokens[0].usedAt).toBeNull();
+    });
+
+    it("allows one concurrent refresh and revokes the session after the competing request", async () => {
+        const { cookie, session } = await loginSession();
+        const responses = await Promise.all([refresh(cookie.pair), refresh(cookie.pair)]);
+        expect(responses.map(response => response.status).sort()).toEqual([200, 401]);
+        const replacement = readRefreshCookie(responses.find(response => response.status === 200)!);
+        const revoked = await sessionState(session.id);
+        expect(revoked.revokedAt).toBeInstanceOf(Date);
+        expect(revoked.refreshTokens.length).toBe(2);
+        expect(revoked.refreshTokens.find(row => row.tokenHash === cookie.digest)?.usedAt).toBeInstanceOf(Date);
+        expect(revoked.refreshTokens.find(row => row.tokenHash === replacement.digest)?.usedAt).toBeNull();
+        await refresh(replacement.pair).expect(401);
     });
 
     it("issues a 15-minute HS256 token and returns the current safe profile", async () => {
