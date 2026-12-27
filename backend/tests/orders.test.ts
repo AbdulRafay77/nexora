@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import request from "supertest";
 import app from "../src/app.js";
 import { prisma } from "../src/config/database.js";
 import { signAccessToken } from "../src/modules/auth/access-token.js";
+import { cancelOrder } from "../src/modules/orders/order.service.js";
 
 describe("Transactional checkout", () => {
     const users: string[] = [];
@@ -232,6 +233,99 @@ describe("Transactional checkout", () => {
         }
         expect(await prisma.cartItem.count({ where: { userId: user.id } })).toBe(0);
         expect(await stock(row.id)).toBe(10);
+    });
+
+    it("cancels once under concurrent and repeated requests and attributes restoration", async () => {
+        const user = await customer();
+        const row = await product();
+        const item = await cart(user.id, row.id);
+        const placed = await checkout(user.token, [item]).expect(201);
+        const id = placed.body.data.id as string;
+        const cancel = () => request(app).post(`/api/orders/${id}/cancel`)
+            .set("Authorization", `Bearer ${user.token}`);
+        const responses = await Promise.all([cancel(), cancel()]);
+        expect(responses.map(response => response.status)).toEqual([204, 204]);
+        await cancel().expect(204);
+        expect(await stock(row.id)).toBe(10);
+        expect((await prisma.order.findUniqueOrThrow({ where: { id } })).status).toBe("CANCELLED");
+        const movements = await prisma.inventoryMovement.findMany({ where: { orderId: id, delta: { gt: 0 } } });
+        expect(movements).toHaveLength(1);
+        expect(movements[0]).toMatchObject({ actorId: user.id, delta: 2, stockAfter: 10, reason: "Order cancelled" });
+    });
+
+    it("enforces cancellation ownership and eligibility", async () => {
+        const owner = await customer();
+        const other = await customer();
+        const admin = await customer("ADMIN");
+        const row = await product();
+        const item = await cart(owner.id, row.id);
+        const placed = await checkout(owner.token, [item]).expect(201);
+        const id = placed.body.data.id as string;
+        const url = `/api/orders/${id}/cancel`;
+        await request(app).post(url).expect(401);
+        await request(app).post(url).set("Authorization", `Bearer ${admin.token}`).expect(403);
+        await request(app).post(url).set("Authorization", `Bearer ${other.token}`).expect(404);
+        await request(app).post(`/api/orders/${randomUUID()}/cancel`)
+            .set("Authorization", `Bearer ${owner.token}`).expect(404);
+        for (const status of ["PAID", "SHIPPED", "DELIVERED"] as const) {
+            await prisma.order.update({ where: { id }, data: { status } });
+            await request(app).post(url).set("Authorization", `Bearer ${owner.token}`).expect(409);
+            expect((await prisma.order.findUniqueOrThrow({ where: { id } })).status).toBe(status);
+        }
+        expect(await stock(row.id)).toBe(8);
+        expect(await prisma.inventoryMovement.count({ where: { orderId: id } })).toBe(1);
+    });
+
+    it("expires only overdue pending orders and restores once under competing workers", async () => {
+        for (const scenario of ["expired", "future", "paid"] as const) {
+            const user = await customer();
+            const row = await product();
+            const item = await cart(user.id, row.id);
+            const placed = await checkout(user.token, [item]).expect(201);
+            const id = placed.body.data.id as string;
+            await prisma.order.update({
+                where: { id }, data: {
+                    expiresAt: new Date(Date.now() + (scenario === "future" ? 60_000 : -60_000)),
+                    status: scenario === "paid" ? "PAID" : "PENDING_PAYMENT"
+                }
+            });
+            const results = await Promise.all([
+                cancelOrder({ orderId: id, mode: "expired" }),
+                cancelOrder({ orderId: id, mode: "expired" })
+            ]);
+            if (scenario === "expired") {
+                expect(results.map(result => result.status).sort()).toEqual(["already_cancelled", "cancelled"]);
+                expect(await stock(row.id)).toBe(10);
+                const movements = await prisma.inventoryMovement.findMany({ where: { orderId: id, delta: { gt: 0 } } });
+                expect(movements).toHaveLength(1);
+                expect(movements[0]).toMatchObject({ actorId: null, delta: 2, stockAfter: 10, reason: "Order expired" });
+            } else {
+                expect(results.map(result => result.status)).toEqual(["conflict", "conflict"]);
+                expect(await stock(row.id)).toBe(8);
+                expect(await prisma.inventoryMovement.count({ where: { orderId: id } })).toBe(1);
+            }
+        }
+    });
+
+    it("rolls back status, earlier stock restorations and movements if later restoration fails", async () => {
+        const user = await customer();
+        const rows = [await product(), await product()].sort((a, b) => a.id.localeCompare(b.id));
+        const items = await Promise.all(rows.map(row => cart(user.id, row.id)));
+        const placed = await checkout(user.token, items).expect(201);
+        const id = placed.body.data.id as string;
+        await prisma.product.update({ where: { id: rows[1].id }, data: { stock: 2147483647 } });
+        const log = vi.spyOn(console, "error").mockImplementation(() => {});
+        try {
+            const response = await request(app).post(`/api/orders/${id}/cancel`)
+                .set("Authorization", `Bearer ${user.token}`).expect(500);
+            expect(response.body).toEqual({ success: false, message: "Internal server error" });
+        } finally {
+            log.mockRestore();
+        }
+        expect((await prisma.order.findUniqueOrThrow({ where: { id } })).status).toBe("PENDING_PAYMENT");
+        expect(await stock(rows[0].id)).toBe(8);
+        expect(await stock(rows[1].id)).toBe(2147483647);
+        expect(await prisma.inventoryMovement.count({ where: { orderId: id, delta: { gt: 0 } } })).toBe(0);
     });
 
     it("enforces order and item constraints directly in PostgreSQL", async () => {

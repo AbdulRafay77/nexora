@@ -194,3 +194,97 @@ export async function checkout(input: CheckoutInput) {
         throw error;
     }
 }
+
+type CancellationInput =
+    | {
+        orderId: string;
+        mode: "customer";
+        userId: string;
+    }
+    | {
+        orderId: string;
+        mode: "expired";
+    };
+
+export async function cancelOrder(input: CancellationInput) {
+    const now = new Date();
+
+    const scope = input.mode === "customer"
+        ? { id: input.orderId, userId: input.userId }
+        : { id: input.orderId };
+
+    return prisma.$transaction(async (tx) => {
+
+        const updated = await tx.order.updateMany({
+            where: {
+                ...scope,
+                status: "PENDING_PAYMENT",
+                ...(input.mode === "expired"
+                    ? { expiresAt: { lte: now } }
+                    : {})
+            },
+            data: {
+                status: "CANCELLED"
+            }
+        });
+
+        if (updated.count === 0) {
+            const order = await tx.order.findFirst({
+                where: scope,
+                select: { status: true }
+            });
+
+            if (!order) {
+                return { status: "not_found" } as const;
+            }
+
+            return order.status === "CANCELLED"
+                ? { status: "already_cancelled" } as const
+                : { status: "conflict" } as const;
+        }
+
+        const items = await tx.orderItem.findMany({
+            where: { orderId: input.orderId },
+            orderBy: { productId: "asc" }
+        });
+
+        for (const item of items) {
+            const [product] = await tx.product.updateManyAndReturn({
+                where: {
+                    id: item.productId,
+                    stock: {
+                        lte: 2147483647 - item.quantity
+                    }
+                },
+                data: {
+                    stock: { increment: item.quantity }
+                },
+                select: { stock: true }
+            });
+
+            if (!product) {
+                throw new Error("Stock restoration failed");
+            }
+
+            await tx.inventoryMovement.create({
+                data: {
+                    productId: item.productId,
+                    orderId: input.orderId,
+                    actorId: input.mode === "customer"
+                        ? input.userId
+                        : null,
+                    delta: item.quantity,
+                    stockAfter: product.stock,
+                    reason: input.mode === "expired"
+                        ? "Order expired"
+                        : "Order cancelled"
+                }
+            });
+        }
+
+        return { status: "cancelled" } as const;
+
+    }, {
+        isolationLevel: "ReadCommitted"
+    });
+}

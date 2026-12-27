@@ -2,7 +2,22 @@ import type { Request, Response } from "express";
 import { prisma } from "../../config/database.js";
 import { idSchema } from "../catalog/catalog.validation.js";
 import { checkoutSchema, orderHistorySchema } from "./order.validation.js";
-import { checkout } from "./order.service.js";
+import { checkout, cancelOrder } from "./order.service.js";
+
+export async function cancel(req: Request, res: Response) {
+    const orderId = idSchema.parse(req.params.id);
+    const result = await cancelOrder({ orderId, mode: "customer", userId: res.locals.auth.sub });
+    res.set("Cache-Control", "no-store");
+    if (result.status === "not_found") {
+        res.status(404).json({ success: false, message: "Order not found" });
+        return;
+    }
+    if (result.status === "conflict") {
+        res.status(409).json({ success: false, message: "Order cannot be cancelled" });
+        return;
+    }
+    res.status(204).end();
+}
 
 function serializeOrder<T extends { totalMinor: bigint }>(order: T) {
     return { ...order, totalMinor: order.totalMinor.toString() };
