@@ -2,11 +2,13 @@ import express from "express";
 import { errorHandler } from "./middleware/error.middleware.js";
 import { prisma } from "./config/database.js";
 import authRoutes from "./modules/auth/auth.routes.js";
+import catalogRoutes from "./modules/catalog/catalog.routes.js";
 
 const app = express();
 
 app.use(express.json());
 app.use("/api/auth", authRoutes);
+app.use("/api", catalogRoutes);
 
 app.get("/api/health", (req, res) => {
     res.status(200).json({
