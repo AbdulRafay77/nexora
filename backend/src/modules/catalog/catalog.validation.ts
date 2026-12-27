@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const idSchema = z.uuid();
+export const idSchema = z.uuid().toLowerCase();
 export const categorySchema = z.strictObject({
     name: z.string().trim().min(1).max(100),
     slug: z.string().trim().max(200).transform(value => value

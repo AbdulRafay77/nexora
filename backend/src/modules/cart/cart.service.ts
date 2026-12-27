@@ -22,6 +22,7 @@ export async function getCart(userId: string) {
 
 export async function setQuantity(userId: string, productId: string, quantity: number) {
     return prisma.$transaction(async tx => {
+        await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId}::uuid FOR UPDATE`;
         // Serialize against stock/availability changes while checking eligibility and writing the cart.
         const products = await tx.$queryRaw<{ isActive: boolean; stock: number }[]>`
             SELECT "isActive", stock FROM products WHERE id = ${productId}::uuid FOR UPDATE
@@ -39,5 +40,8 @@ export async function setQuantity(userId: string, productId: string, quantity: n
 }
 
 export async function removeItem(userId: string, productId: string) {
-    await prisma.cartItem.deleteMany({ where: { userId, productId } });
+    await prisma.$transaction(async tx => {
+        await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId}::uuid FOR UPDATE`;
+        await tx.cartItem.deleteMany({ where: { userId, productId } });
+    });
 }
