@@ -34,6 +34,19 @@ function sessionState(id: string) {
     return prisma.session.findUniqueOrThrow({ where: { id }, include: { refreshTokens: true } });
 }
 
+async function logout(cookie?: string) {
+    const post = request(app).post("/api/auth/logout");
+    const response = await (cookie === undefined ? post : post.set("Cookie", cookie)).expect(204);
+    expect(response.text).toBe("");
+    expect(response.get("Cache-Control")).toBe("no-store");
+    const cookies = (response.get("Set-Cookie") ?? [])
+        .filter(header => header.startsWith("refreshToken="));
+    expect(cookies.length).toBe(1);
+    const [pair, ...attributes] = cookies[0].split(/;\s*/);
+    expect(pair === "refreshToken=").toBe(true);
+    checkCookieAttributes(attributes, new Date(0));
+}
+
 describe("Login and authenticated profile", () => {
     const email = `login-${randomUUID()}@example.com`;
     const password = "Example login password";
@@ -135,6 +148,84 @@ describe("Login and authenticated profile", () => {
         expect(revoked.refreshTokens.find(row => row.tokenHash === cookie.digest)?.usedAt).toBeInstanceOf(Date);
         expect(revoked.refreshTokens.find(row => row.tokenHash === replacement.digest)?.usedAt).toBeNull();
         await refresh(replacement.pair).expect(401);
+    });
+
+    describe("Logout", () => {
+        it("clears the cookie, revokes the session, and rejects the captured token", async () => {
+            const { cookie, session } = await loginSession();
+            expect(session.revokedAt).toBeNull();
+            await logout(cookie.pair);
+            const revoked = await sessionState(session.id);
+            expect(revoked.revokedAt).toBeInstanceOf(Date);
+            await refresh(cookie.pair).expect(401);
+            const final = await sessionState(session.id);
+            expect(final.revokedAt).toEqual(revoked.revokedAt);
+            expect(final.refreshTokens.length).toBe(1);
+            expect(final.refreshTokens[0].usedAt).toBeNull();
+        });
+
+        it("returns 204 on repeated logout and preserves the original revocation", async () => {
+            const { cookie, session } = await loginSession();
+            await logout(cookie.pair);
+            const revoked = await sessionState(session.id);
+            expect(revoked.revokedAt).toBeInstanceOf(Date);
+            await logout(cookie.pair);
+            await logout();
+            expect((await sessionState(session.id)).revokedAt).toEqual(revoked.revokedAt);
+        });
+
+        it.each(["missing", "malformed", "unknown"])("handles a %s refresh token gracefully", async kind => {
+            const { session } = await loginSession();
+            let cookie: string | undefined;
+            if (kind === "malformed") cookie = "refreshToken=malformed";
+            if (kind === "unknown") cookie = `refreshToken=${randomBytes(32).toString("hex")}`;
+            await logout(cookie);
+            const active = await sessionState(session.id);
+            expect(active.revokedAt).toBeNull();
+            expect(active.refreshTokens.length).toBe(1);
+            expect(active.refreshTokens[0].usedAt).toBeNull();
+        });
+
+        it("keeps another session for the same user active", async () => {
+            const first = await loginSession();
+            const second = await loginSession();
+            expect(first.session.userId).toBe(second.session.userId);
+            expect(first.session.id).not.toBe(second.session.id);
+            await logout(first.cookie.pair);
+            expect((await sessionState(first.session.id)).revokedAt).toBeInstanceOf(Date);
+            expect((await sessionState(second.session.id)).revokedAt).toBeNull();
+            const response = await refresh(second.cookie.pair).expect(200);
+            const replacement = readRefreshCookie(response);
+            const active = await sessionState(second.session.id);
+            expect(active.revokedAt).toBeNull();
+            expect(active.refreshTokens.find(row => row.tokenHash === replacement.digest)?.usedAt).toBeNull();
+        });
+
+        it("revokes the session when logout uses a token consumed by refresh", async () => {
+            const { cookie, session } = await loginSession();
+            const response = await refresh(cookie.pair).expect(200);
+            const replacement = readRefreshCookie(response);
+            await logout(cookie.pair);
+            expect((await sessionState(session.id)).revokedAt).toBeInstanceOf(Date);
+            await refresh(replacement.pair).expect(401);
+        });
+
+        it("leaves the session revoked after concurrent logout and refresh", async () => {
+            const { cookie, session } = await loginSession();
+            const [, response] = await Promise.all([logout(cookie.pair), refresh(cookie.pair)]);
+            // Either request may acquire the session lock first.
+            expect([200, 401]).toContain(response.status);
+            const revoked = await sessionState(session.id);
+            expect(revoked.revokedAt).toBeInstanceOf(Date);
+            expect(revoked.refreshTokens.length).toBe(response.status === 200 ? 2 : 1);
+            if (response.status === 200) {
+                const replacement = readRefreshCookie(response);
+                expect(revoked.refreshTokens.find(row => row.tokenHash === cookie.digest)?.usedAt).toBeInstanceOf(Date);
+                await refresh(replacement.pair).expect(401);
+            }
+            await refresh(cookie.pair).expect(401);
+            expect((await sessionState(session.id)).revokedAt).toEqual(revoked.revokedAt);
+        });
     });
 
     it("issues a 15-minute HS256 token and returns the current safe profile", async () => {
