@@ -1,7 +1,12 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { jwtVerify, SignJWT } from "jose";
 import request from "supertest";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import express from "express";
+import { authenticate } from "../src/middleware/auth.middleware.js";
+import { requireRole } from "../src/middleware/role.middleware.js";
+import { signAccessToken } from "../src/modules/auth/access-token.js";
+import { registrationLimiter, loginLimiter, refreshLimiter } from "../src/middleware/rate-limit.middleware.js";
 import app from "../src/app.js";
 import { prisma } from "../src/config/database.js";
 import { env } from "../src/config/env.js";
@@ -48,6 +53,12 @@ async function logout(cookie?: string) {
 }
 
 describe("Login and authenticated profile", () => {
+    beforeEach(() => {
+        for (const limiter of [registrationLimiter, loginLimiter, refreshLimiter]) {
+            limiter.resetKey("::/56");
+            limiter.resetKey("127.0.0.1");
+        }
+    });
     const email = `login-${randomUUID()}@example.com`;
     const password = "Example login password";
     const key = Buffer.from(env.JWT_SECRET, "hex");
@@ -65,6 +76,37 @@ describe("Login and authenticated profile", () => {
             if (profile) await prisma.user.delete({ where: { id: profile.id } });
         } finally {
             await prisma.$disconnect();
+        }
+    });
+
+    it("enforces current database roles and rejects deleted users on a test-only route", async () => {
+        const protectedApp = express();
+        protectedApp.get("/admin", authenticate, requireRole("ADMIN"), (_req, res) => res.sendStatus(204));
+        protectedApp.get("/role-only", requireRole("ADMIN"), (_req, res) => res.sendStatus(204));
+        await request(protectedApp).get("/admin").expect(401);
+        await request(protectedApp).get("/role-only").expect(401);
+        const customerToken = await signAccessToken({ id: profile.id, role: "CUSTOMER" });
+        const access = (token: string) => request(protectedApp).get("/admin").set("Authorization", `Bearer ${token}`);
+        await access(customerToken).expect(403);
+        try {
+            await prisma.user.update({ where: { id: profile.id }, data: { role: "ADMIN" } });
+            await access(customerToken).expect(204);
+            const adminToken = await signAccessToken({ id: profile.id, role: "ADMIN" });
+            await access(adminToken).expect(204);
+            await prisma.user.update({ where: { id: profile.id }, data: { role: "CUSTOMER" } });
+            await access(adminToken).expect(403);
+        } finally {
+            await prisma.user.update({ where: { id: profile.id }, data: { role: "CUSTOMER" } });
+        }
+        const deleted = await prisma.user.create({
+            data: { email: `deleted-${randomUUID()}@example.com`, passwordHash: "unused", role: "ADMIN" }
+        });
+        try {
+            const token = await signAccessToken(deleted);
+            await prisma.user.delete({ where: { id: deleted.id } });
+            await access(token).expect(401);
+        } finally {
+            await prisma.user.deleteMany({ where: { id: deleted.id } });
         }
     });
 
