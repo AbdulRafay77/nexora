@@ -1,8 +1,11 @@
 import type { Request, Response } from "express";
 import { loginSchema, registerSchema } from "./auth.validation.js";
 import { getProfile, loginUser, registerUser } from "./auth.service.js";
-import { env } from "../../config/env.js";
-import { rotateRefreshToken } from "./session.service.js";
+import { rotateRefreshToken, revokeSession } from "./session.service.js";
+import {
+    setRefreshCookie,
+    clearRefreshCookie
+} from "./refresh-cookie.js";
 
 export async function register(
     req: Request,
@@ -52,13 +55,11 @@ export async function login(req: Request, res: Response) {
         return;
     }
 
-    res.cookie("refreshToken", auth.refreshToken, {
-        httpOnly: true,
-        secure: env.NODE_ENV === "production",
-        sameSite: "strict",
-        path: "/api/auth",
-        expires: auth.expiresAt
-    });
+    setRefreshCookie(
+        res,
+        auth.refreshToken,
+        auth.expiresAt
+    );
 
     res.set("Cache-Control", "no-store").json({
         success: true,
@@ -87,12 +88,7 @@ export async function refresh(req: Request, res: Response) {
         : null;
 
     if (!auth) {
-        res.clearCookie("refreshToken", {
-            httpOnly: true,
-            secure: env.NODE_ENV === "production",
-            sameSite: "strict",
-            path: "/api/auth"
-        });
+        clearRefreshCookie(res);
 
         res.status(401).json({
             success: false,
@@ -101,13 +97,11 @@ export async function refresh(req: Request, res: Response) {
         return;
     }
 
-    res.cookie("refreshToken", auth.refreshToken, {
-        httpOnly: true,
-        secure: env.NODE_ENV === "production",
-        sameSite: "strict",
-        path: "/api/auth",
-        expires: auth.expiresAt
-    });
+    setRefreshCookie(
+        res,
+        auth.refreshToken,
+        auth.expiresAt
+    );
 
     res.json({
         success: true,
@@ -115,4 +109,18 @@ export async function refresh(req: Request, res: Response) {
             accessToken: auth.accessToken
         }
     });
+}
+
+export async function logout(req: Request, res: Response) {
+    const rawToken: unknown = req.cookies?.refreshToken;
+
+    if (typeof rawToken === "string") {
+        await revokeSession(rawToken);
+    }
+
+    clearRefreshCookie(res);
+
+    res.set("Cache-Control", "no-store")
+        .status(204)
+        .end();
 }
