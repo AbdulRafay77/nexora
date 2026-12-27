@@ -111,3 +111,28 @@ export async function rotateRefreshToken(rawToken: string) {
         isolationLevel: "ReadCommitted"
     });
 }
+
+export async function revokeSession(rawToken: string) {
+    if (!/^[0-9a-f]{64}$/.test(rawToken)) {
+        return;
+    }
+
+    const tokenHash = hashRefreshToken(rawToken);
+
+    const token = await prisma.refreshToken.findUnique({
+        where: { tokenHash },
+        select: { sessionId: true }
+    });
+
+    if (!token) return;
+
+    await prisma.session.updateMany({
+        where: {
+            id: token.sessionId,
+            revokedAt: null
+        },
+        data: {
+            revokedAt: new Date()
+        }
+    });
+}
