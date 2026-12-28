@@ -10,7 +10,9 @@ const envSchema = z.object({
 
     PORT: z.coerce.number().int().min(1).max(65535),
     DATABASE_URL: z.string().url(),
-    JWT_SECRET: z.string().length(64).regex(/^[0-9a-f]+$/i)
+    JWT_SECRET: z.string().length(64).regex(/^[0-9a-f]+$/i),
+    SAFEPAY_API_KEY: z.string().trim().min(1).optional(),
+    SAFEPAY_SECRET_KEY: z.string().trim().min(1).optional()
 });
 
 const result = envSchema.safeParse(process.env);
