@@ -159,6 +159,8 @@ model Order {
     @@index([userId, createdAt, id])
     @@index([status, expiresAt])
     @@map("orders")
+
+    payment Payment?
 }
 
 model OrderItem {
@@ -175,4 +177,55 @@ model OrderItem {
     @@id([orderId, productId])
     @@index([productId])
     @@map("order_items")
+}
+
+enum PaymentProvider {
+    SAFEPAY
+}
+
+enum PaymentStatus {
+    CREATING
+    PENDING
+    SUCCEEDED
+    FAILED
+    REQUIRES_REVIEW
+    REFUND_REQUIRED
+    REFUNDED
+}
+
+model Payment {
+    id              String          @id @default(uuid()) @db.Uuid
+    orderId         String          @unique @db.Uuid
+    provider        PaymentProvider @default(SAFEPAY)
+    providerTracker String?
+    amountMinor     BigInt
+    currency        String          @default("PKR")
+    status          PaymentStatus   @default(CREATING)
+    confirmedAt     DateTime?
+    createdAt       DateTime        @default(now())
+    updatedAt       DateTime        @updatedAt
+
+    order Order @relation(fields: [orderId], references: [id], onDelete: Restrict)
+
+    webhookEvents WebhookEvent[]
+
+    @@unique([provider, providerTracker])
+    @@map("payments")
+}
+
+model WebhookEvent {
+    id          String          @id @default(uuid()) @db.Uuid
+    provider    PaymentProvider
+    eventKey    String
+    eventType   String
+    payloadHash String
+    paymentId   String?         @db.Uuid
+    receivedAt  DateTime        @default(now())
+    processedAt DateTime?
+
+    payment Payment? @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+
+    @@unique([provider, eventKey])
+    @@index([paymentId])
+    @@map("webhook_events")
 }
