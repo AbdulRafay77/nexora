@@ -1,19 +1,29 @@
-import { randomUUID } from "node:crypto";
-import { createPaymentSession } from "./modules/payments/safepay.service.js";
+import { createSafepayClient } from "./config/safepay.js";
+import { z } from "zod";
 
-async function testPayment() {
+const passportSchema = z.object({
+    data: z.string().min(1)
+});
+
+async function testPassport() {
     try {
-        const result = await createPaymentSession({
-            orderId: randomUUID(),
-            amountMinor: 100000n
-        });
+        const safepay = createSafepayClient();
 
-        console.log("Payment session created!");
-        console.log("State:", result.state);
-        console.log("Tracker received:", Boolean(result.tracker));
+        const response =
+            await safepay.client.passport.create();
+
+        const result = passportSchema.safeParse(response);
+
+        if (!result.success) {
+            console.log("Unexpected response structure");
+            return;
+        }
+
+        console.log("Passport created successfully!");
+        console.log("Token received:", Boolean(result.data));
 
     } catch (error) {
-        console.error("Payment session failed");
+        console.error("Passport creation failed");
 
         if (error instanceof Error) {
             console.error("Error type:", error.name);
@@ -27,4 +37,4 @@ async function testPayment() {
     }
 }
 
-testPayment();
+testPassport();
